@@ -514,3 +514,4 @@ ZovikPOS supports modern digital and counter payments:
 
 © 2026 **ZovikPOS Enterprise Systems**. All Rights Reserved.  
 Built for modern canteens, restaurants, and food enterprises.
+# zovikposupdated
