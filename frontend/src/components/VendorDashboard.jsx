@@ -206,6 +206,13 @@ const VendorDashboard = ({ user }) => {
       const handleInventoryUpdate = () => {
         fetchMenu();
       };
+      const handleModificationEvent = (payload) => {
+        playOrderChimeRef.current();
+        if (payload?.orderNumber) {
+          showToast(`Order edit update on ${payload.orderNumber}`);
+        }
+        scheduleResync();
+      };
       const handleConnect = () => {
         scheduleResync();
         clearInterval(pollTimer);
@@ -221,6 +228,11 @@ const VendorDashboard = ({ user }) => {
       socket.on('paymentSettings:update', handlePaymentSettings);
       socket.on('menu:update', handleMenuUpdate);
       socket.on('inventory:update', handleInventoryUpdate);
+      socket.on('order:modification', handleModificationEvent);
+      socket.on('order:items_added', handleModificationEvent);
+      socket.on('order:cancellation_request', scheduleResync);
+      socket.on('order:cancellation_decision', scheduleResync);
+      socket.on('analytics:update', scheduleResync);
       socket.on('connect', handleConnect);
       socket.on('disconnect', handleDisconnect);
       if (!socket.connected) handleDisconnect();
@@ -237,6 +249,11 @@ const VendorDashboard = ({ user }) => {
         socket.off('paymentSettings:update', handlePaymentSettings);
         socket.off('menu:update', handleMenuUpdate);
         socket.off('inventory:update', handleInventoryUpdate);
+        socket.off('order:modification', handleModificationEvent);
+        socket.off('order:items_added', handleModificationEvent);
+        socket.off('order:cancellation_request', scheduleResync);
+        socket.off('order:cancellation_decision', scheduleResync);
+        socket.off('analytics:update', scheduleResync);
         socket.off('connect', handleConnect);
         socket.off('disconnect', handleDisconnect);
       };
@@ -562,8 +579,75 @@ const VendorDashboard = ({ user }) => {
     }
   };
 
+  const handleVerifyModification = async (orderId, modificationId, approve) => {
+    const key = `mod-${modificationId}`;
+    if (pendingVerifyingIds.has(key)) return;
+    setPendingVerifyingIds((prev) => new Set(prev).add(key));
+    setError('');
+    try {
+      const idempotencyKey = globalThis.crypto?.randomUUID?.() || `verify-mod-${modificationId}-${Date.now()}`;
+      const res = await api.put(
+        `/orders/${orderId}/modifications/${modificationId}/verify`,
+        {
+          approve,
+          reason: approve
+            ? 'Additional cash payment verified by cashier.'
+            : 'Additional payment rejected by cashier.',
+        },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      );
+      if (res.data?.order) {
+        acceptServerOrder(res.data.order);
+        if (selectedOrder && selectedOrder.id === orderId) {
+          setSelectedOrder(res.data.order);
+        }
+      }
+      showToast(
+        approve
+          ? 'Additional payment verified and new items released to kitchen!'
+          : 'Additional payment rejected. Original order unchanged.',
+        approve ? 'success' : 'error'
+      );
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to process additional payment.');
+    } finally {
+      setPendingVerifyingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
   // Sub-tab inside Payment Verification: 'all' | 'cod' | 'online'
   const [verificationSubTab, setVerificationSubTab] = useState('all');
+
+  // Pending additional payments from After Order Edit
+  const pendingAddOnModifications = useMemo(() => {
+    const list = [];
+    for (const o of orders) {
+      if (['CANCELLED', 'COMPLETED', 'REFUNDED'].includes(o.status)) continue;
+      for (const m of (o.modifications || [])) {
+        if (m.status === 'PENDING_PAYMENT') {
+          list.push({ order: o, modification: m });
+        }
+      }
+    }
+    return list;
+  }, [orders]);
+
+  // Auto-verified online additional payments for cashier visibility
+  const verifiedOnlineAddOns = useMemo(() => {
+    const list = [];
+    for (const o of orders) {
+      for (const m of (o.modifications || [])) {
+        if (m.status === 'COMPLETED' && m.paymentMethod && m.paymentMethod !== 'COD') {
+          list.push({ order: o, modification: m });
+        }
+      }
+    }
+    return list.slice(0, 6);
+  }, [orders]);
 
   // Filter orders for Payment Verification Tab (both COD & Online)
   const verificationOrders = useMemo(() => orders.filter(
@@ -595,11 +679,11 @@ const VendorDashboard = ({ user }) => {
     return {
       todaySales,
       activeCount: activeOrders.length,
-      verificationCount: verificationOrders.length,
+      verificationCount: verificationOrders.length + pendingAddOnModifications.filter((x) => x.modification.paymentMethod === 'COD').length,
       lowStockCount,
       outOfStockCount,
     };
-  }, [orders, menu, activeOrders, verificationOrders]);
+  }, [orders, menu, activeOrders, verificationOrders, pendingAddOnModifications]);
 
   return (
     <div className="responsive-shell staff-theme-root staff-cashier-root min-h-screen text-[var(--text-main)] p-4 sm:p-6 relative selection:bg-[var(--sb-primary)]/30 font-sans">
@@ -857,6 +941,88 @@ const VendorDashboard = ({ user }) => {
                 💳 Online Payments ({onlineVerificationOrders.length})
               </button>
             </div>
+
+            {/* Pending Additional Payments (After Order Edit) */}
+            {pendingAddOnModifications.length > 0 && (
+              <div className="p-4 bg-[var(--card-bg)] border border-[#E85D2A]/40 rounded-2xl space-y-3 shadow-md">
+                <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2">
+                  <h4 className="font-extrabold text-[var(--text-main)] text-xs uppercase tracking-wider font-mono">
+                    Additional Payments Pending ({pendingAddOnModifications.length})
+                  </h4>
+                  <span className="text-[10px] text-amber-400 font-bold">Original items already paid / untouched</span>
+                </div>
+                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {pendingAddOnModifications.map(({ order, modification }) => {
+                    const isCash = modification.paymentMethod === 'COD';
+                    const busy = pendingVerifyingIds.has(`mod-${modification.id}`);
+                    return (
+                      <div key={modification.id} className="p-3.5 bg-[var(--bg-color)] border border-amber-500/30 rounded-xl space-y-2.5 text-xs">
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <strong className="font-mono text-[var(--text-main)] block">{order.orderNumber}</strong>
+                            <span className="text-[10px] text-[var(--text-muted)]">{resolveTableLabel(order)} • Add-on #{modification.id}</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[9px] font-black uppercase">
+                            {isCash ? 'Cash Due' : `${modification.paymentMethod} Pending`}
+                          </span>
+                        </div>
+                        <div className="text-[11px] space-y-0.5 text-[var(--text-muted)] border-y border-[var(--border-color)] py-1.5">
+                          {(modification.items || []).map((it) => (
+                            <div key={it.id} className="flex justify-between">
+                              <span>{it.quantity} × {it.nameSnapshot}</span>
+                              <span className="font-mono">Rs. {Number(it.subtotal || 0).toFixed(0)}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex justify-between text-[11px] font-mono">
+                          <span className="text-[var(--text-muted)]">Original: Rs. {Number(order.originalTotal || order.total || 0).toFixed(0)}</span>
+                          <strong className="text-emerald-400">+Rs. {Number(modification.amountDelta || 0).toFixed(2)}</strong>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleVerifyModification(order.id, modification.id, false)}
+                            className="flex-1 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-400 text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                          >
+                            Reject
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || !isCash}
+                            onClick={() => handleVerifyModification(order.id, modification.id, true)}
+                            className="flex-1 py-2 rounded-lg bg-[var(--sb-primary)] hover:bg-[var(--sb-primary-hover)] text-white text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                            title={!isCash ? 'Online payments auto-verify via PayFast' : 'Confirm cash received and send to kitchen'}
+                          >
+                            {busy ? '…' : (isCash ? 'Verify & Release' : 'Awaiting Gateway')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Auto-Verified Online Add-on Payments */}
+            {verifiedOnlineAddOns.length > 0 && (
+              <div className="p-3.5 bg-[var(--card-bg)] border border-emerald-500/25 rounded-2xl space-y-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400 block">
+                  Auto-Verified Online Add-on Payments
+                </span>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                  {verifiedOnlineAddOns.map(({ order, modification }) => (
+                    <div key={modification.id} className="p-2.5 rounded-xl bg-[var(--bg-color)] border border-emerald-500/20 flex justify-between items-center font-mono">
+                      <div>
+                        <strong className="text-[var(--text-main)] block">{order.orderNumber}</strong>
+                        <span className="text-[10px] text-[var(--text-muted)]">{modification.paymentMethod} • {modification.paymentTxId || 'Verified'}</span>
+                      </div>
+                      <strong className="text-emerald-400">+Rs. {Number(modification.amountDelta || 0).toFixed(0)}</strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Cashier Multi-Round Table Billing Overview (Rule 6) */}
             {(() => {
@@ -1200,10 +1366,53 @@ const VendorDashboard = ({ user }) => {
                 </div>
               </div>
 
-              <div className="pt-2 flex justify-between items-center text-sm font-extrabold border-t border-[var(--border-color)]">
-                <span className="text-[var(--text-muted)]">Total Charged (This Round):</span>
-                <span className="text-lg text-emerald-400 font-mono">Rs. {Number(selectedOrder.total || 0).toFixed(2)}</span>
-              </div>
+                    <div className="space-y-1 text-xs border-t border-[var(--border-color)] pt-2 font-mono">
+                      {(Number(selectedOrder.additionalTotal) > 0 || Number(selectedOrder.refundedTotal) > 0) && (
+                        <>
+                          <div className="flex justify-between text-[var(--text-muted)]">
+                            <span>Original Amount:</span>
+                            <span>Rs. {Number(selectedOrder.originalTotal || 0).toFixed(2)}</span>
+                          </div>
+                          {Number(selectedOrder.additionalTotal) > 0 && (
+                            <div className="flex justify-between text-amber-400">
+                              <span>Additional Confirmed:</span>
+                              <span>+Rs. {Number(selectedOrder.additionalTotal || 0).toFixed(2)}</span>
+                            </div>
+                          )}
+                          {Number(selectedOrder.refundedTotal) > 0 && (
+                            <div className="flex justify-between text-rose-400">
+                              <span>Refunded / Adjusted:</span>
+                              <span>-Rs. {Number(selectedOrder.refundedTotal || 0).toFixed(2)}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <div className="pt-1 flex justify-between items-center text-sm font-extrabold">
+                        <span className="text-[var(--text-muted)]">Updated Total:</span>
+                        <span className="text-lg text-emerald-400 font-mono">Rs. {Number(selectedOrder.total || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+
+                    {/* Payment & Modification History */}
+                    {Array.isArray(selectedOrder.payments) && selectedOrder.payments.length > 0 && (
+                      <div className="space-y-1.5 pt-2">
+                        <span className="text-[10px] font-extrabold text-[var(--text-muted)] uppercase tracking-wider block">
+                          Payment &amp; Refund History
+                        </span>
+                        <div className="bg-[var(--bg-color)] p-3 rounded-xl border border-[var(--border-color)] space-y-1.5 text-[11px] font-mono">
+                          {selectedOrder.payments.map((p) => (
+                            <div key={p.id} className="flex justify-between gap-2 border-b border-[var(--border-color)] pb-1 last:border-none last:pb-0">
+                              <span className="text-[var(--text-muted)]">
+                                <strong className="text-[var(--text-main)]">{p.type}</strong> · {p.method} · {p.status}
+                              </span>
+                              <span className={p.type === 'REFUND' ? 'text-rose-400 font-bold' : 'text-emerald-400 font-bold'}>
+                                {p.type === 'REFUND' ? '-' : ''}Rs. {Number(p.amount || 0).toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
               {/* Multi-Round Table Billing Statement (Rule 6) */}
               {(() => {
